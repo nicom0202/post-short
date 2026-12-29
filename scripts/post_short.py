@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -19,7 +20,14 @@ CONFIG = Path.home() / ".config" / "post-short"
 CLIENT_SECRET = CONFIG / "client_secret.json"
 TOKEN = CONFIG / "token.json"
 POSTED = CONFIG / "posted.json"
-SCOPES = ["https://www.googleapis.com/auth/youtube"]
+# Upload and read only: this sign-in can't edit or delete existing videos.
+SCOPES = [
+    "https://www.googleapis.com/auth/youtube.upload",
+    "https://www.googleapis.com/auth/youtube.readonly",
+]
+# Only Google's own endpoints, so a tampered client file can't send sign-in elsewhere.
+AUTH_URIS = ("https://accounts.google.com/o/oauth2/auth", "https://accounts.google.com/o/oauth2/v2/auth")
+TOKEN_URIS = ("https://oauth2.googleapis.com/token", "https://accounts.google.com/o/oauth2/token")
 MAX_SECONDS = 180
 
 CATEGORIES = {
@@ -123,24 +131,47 @@ def build_body(inputs: dict) -> dict:
 
 
 def save_private(path: Path, text: str) -> None:
+    """Replace the file with one only this user can read, whatever was there before."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
-        f.write(text)
+    path.parent.chmod(0o700)
+    fd, temp = tempfile.mkstemp(dir=path.parent)  # created with mode 0600
+    try:
+        with open(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(temp, path)
+    except BaseException:
+        Path(temp).unlink(missing_ok=True)
+        raise
+
+
+def read_client(source: Path) -> dict:
+    """Read a Google OAuth client file, keeping only checked fields."""
+    if not source.is_file():
+        raise PostError(f"No such file: {source}")
+    try:
+        data = json.loads(source.read_text(encoding="utf-8"))
+    except ValueError:
+        raise PostError("That isn't a Google OAuth client file.") from None
+    client = data.get("installed") if isinstance(data, dict) else None
+    if not isinstance(client, dict):
+        raise PostError("That isn't a Desktop app OAuth client. Create one of type Desktop app and use its JSON file.")
+    keys = ("client_id", "client_secret", "auth_uri", "token_uri")
+    if not all(isinstance(client.get(k), str) for k in keys):
+        raise PostError("The client file is incomplete. Download it again from Google.")
+    if (
+        client["auth_uri"] not in AUTH_URIS
+        or client["token_uri"] not in TOKEN_URIS
+        or not client["client_id"].endswith(".apps.googleusercontent.com")
+    ):
+        raise PostError("This client file doesn't point to Google's sign-in. Don't use it.")
+    return {"installed": {k: client[k] for k in keys} | {"redirect_uris": ["http://localhost"]}}
 
 
 def import_client(source: Path) -> None:
     """Save the Google OAuth client file where the skill looks for it."""
-    if not source.is_file():
-        raise PostError(f"No such file: {source}")
-    try:
-        text = source.read_text(encoding="utf-8")
-        data = json.loads(text)
-    except ValueError:
-        raise PostError("That isn't a Google OAuth client file.") from None
-    if not isinstance(data, dict) or "installed" not in data:
-        raise PostError("That isn't a Desktop app OAuth client. Create one of type Desktop app and use its JSON file.")
-    save_private(CLIENT_SECRET, text)
+    save_private(CLIENT_SECRET, json.dumps(read_client(source)))
     print(f"Saved: {CLIENT_SECRET}")
+    print(f"The original is still at {source}. It's no longer needed there.")
 
 
 def status() -> None:
@@ -157,7 +188,7 @@ def login():
 
     if not CLIENT_SECRET.exists():
         raise PostError("The Google client file is missing. Follow SETUP.md.")
-    creds = InstalledAppFlow.from_client_secrets_file(str(CLIENT_SECRET), SCOPES).run_local_server(port=0)
+    creds = InstalledAppFlow.from_client_config(read_client(CLIENT_SECRET), SCOPES).run_local_server(port=0)
     save_private(TOKEN, creds.to_json())
 
 
@@ -178,14 +209,16 @@ def service():
     return build("youtube", "v3", credentials=creds, cache_discovery=False)
 
 
-def print_channel(yt) -> None:
+def print_channel(yt) -> str:
+    """Print the connected channel's name and return its id."""
     items = yt.channels().list(part="snippet", mine=True).execute().get("items", [])
     if not items:
         raise PostError("This Google account has no YouTube channel.")
     print(f"Channel: {items[0]['snippet']['title']}")
+    return items[0]["id"]
 
 
-def upload(video: Path, inputs_file: Path, dry_run: bool, again: bool) -> None:
+def upload(video: Path, inputs_file: Path, dry_run: bool, again: bool, code: str | None = None) -> None:
     check_video(video)
     inputs = json.loads(inputs_file.read_text(encoding="utf-8"))
     body = build_body(inputs)
@@ -194,16 +227,23 @@ def upload(video: Path, inputs_file: Path, dry_run: bool, again: bool) -> None:
     posted = json.loads(POSTED.read_text(encoding="utf-8")) if POSTED.exists() else {}
     if digest in posted and not again:
         raise PostError(f"This video was already posted: {posted[digest]}")
+    yt = service()
+    channel = print_channel(yt)
+    # Ties an upload to the exact video, inputs and channel that the preview showed.
+    preview = json.dumps([digest, body, inputs["notify_subscribers"], channel], sort_keys=True)
+    expected = hashlib.sha256(preview.encode()).hexdigest()[:12]
     if dry_run:
         print(f"Category: {CATEGORIES[inputs['category']]}")
         print(f"Notify subscribers: {inputs['notify_subscribers']}")
         print(json.dumps(body, indent=2, ensure_ascii=False))
         print("Dry run: nothing was uploaded.")
+        print(f"Approval code: {expected}")
         return
+    if code != expected:
+        raise PostError("The approval code doesn't match. Run --dry-run again and have the user approve the preview.")
 
     from googleapiclient.http import MediaFileUpload
 
-    yt = service()
     media = MediaFileUpload(str(video), mimetype="video/*", chunksize=8 * 1024 * 1024, resumable=True)
     request = yt.videos().insert(
         part=",".join(body), body=body, media_body=media, notifySubscribers=inputs["notify_subscribers"]
@@ -236,6 +276,7 @@ def main() -> int:
     up.add_argument("video", type=Path)
     up.add_argument("inputs", type=Path)
     up.add_argument("--dry-run", action="store_true")
+    up.add_argument("--code", help="approval code printed by --dry-run")
     up.add_argument("--again", action="store_true")
     args = parser.parse_args()
     try:
@@ -253,7 +294,7 @@ def main() -> int:
         elif args.command == "channel":
             print_channel(service())
         else:
-            upload(args.video.expanduser(), args.inputs, args.dry_run, args.again)
+            upload(args.video.expanduser(), args.inputs, args.dry_run, args.again, args.code)
     except PostError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
